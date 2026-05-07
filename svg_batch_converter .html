@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SVG Batch Converter</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; background: #f5f5f5; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .card { background: #fff; border-radius: 16px; padding: 32px; width: 100%; max-width: 560px; box-shadow: 0 2px 16px rgba(0,0,0,0.08); }
+    h1 { font-size: 20px; font-weight: 600; margin-bottom: 6px; color: #111; }
+    .sub { font-size: 13px; color: #888; margin-bottom: 24px; }
+    #drop {
+      border: 2px dashed #ccc; border-radius: 12px; padding: 36px 20px;
+      text-align: center; cursor: pointer; background: #fafafa;
+      transition: background .15s, border-color .15s;
+    }
+    #drop:hover, #drop.over { background: #f0f4ff; border-color: #6a8fff; }
+    #drop p { font-size: 14px; color: #555; }
+    #drop span { font-size: 12px; color: #aaa; display: block; margin-top: 6px; }
+    #file-list { margin-top: 16px; display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+    .file-row {
+      display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+      border: 1px solid #eee; border-radius: 8px; font-size: 13px; background: #fafafa;
+    }
+    .file-row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #222; }
+    .file-row .status { font-size: 12px; color: #aaa; min-width: 70px; text-align: right; }
+    .file-row .status.ok  { color: #22a05a; font-weight: 500; }
+    .file-row .status.err { color: #e03e3e; font-weight: 500; }
+    .controls { display: flex; gap: 12px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
+    .controls label { font-size: 13px; color: #555; }
+    select, input[type=number] {
+      border: 1px solid #ddd; border-radius: 8px; padding: 6px 10px;
+      font-size: 13px; background: #fff; outline: none;
+    }
+    select:focus, input[type=number]:focus { border-color: #6a8fff; }
+    input[type=number] { width: 72px; }
+    button {
+      margin-left: auto; background: #222; color: #fff; border: none;
+      border-radius: 8px; padding: 9px 18px; font-size: 13px; font-weight: 500;
+      cursor: pointer; transition: background .15s;
+    }
+    button:hover { background: #444; }
+    button:disabled { background: #bbb; cursor: not-allowed; }
+    #progress {
+      margin-top: 14px; font-size: 13px; color: #888;
+      min-height: 20px; text-align: center;
+    }
+    #progress.ok  { color: #22a05a; font-weight: 500; }
+    #progress.err { color: #e03e3e; }
+    .progress-bar-wrap { margin-top: 10px; background: #eee; border-radius: 99px; height: 6px; overflow: hidden; display: none; }
+    .progress-bar { height: 100%; background: #6a8fff; border-radius: 99px; width: 0%; transition: width .2s; }
+    canvas { display: none; }
+  </style>
+</head>
+<body>
+<div class="card">
+  <h1>SVG Batch Converter</h1>
+  <p class="sub">Convert SVG files to PNG or JPEG — drop a ZIP or individual SVGs</p>
+
+  <div id="drop">
+    <p>Drop SVG files or a ZIP here</p>
+    <span>or click to browse</span>
+    <input type="file" id="file-input" multiple accept=".svg,.zip,image/svg+xml,application/zip" style="display:none">
+  </div>
+
+  <div id="file-list"></div>
+
+  <div class="controls">
+    <label>Format</label>
+    <select id="fmt">
+      <option value="png">PNG</option>
+      <option value="jpeg">JPEG</option>
+    </select>
+    <label>Scale</label>
+    <input type="number" id="scale" value="2" min="0.5" max="4" step="0.5">
+    <button id="convert-btn" onclick="startConvert()">Convert + Download ZIP</button>
+  </div>
+
+  <div class="progress-bar-wrap" id="bar-wrap">
+    <div class="progress-bar" id="bar"></div>
+  </div>
+  <div id="progress"></div>
+  <canvas id="canvas"></canvas>
+</div>
+
+<script>
+const drop      = document.getElementById('drop');
+const fileInput = document.getElementById('file-input');
+const fileList  = document.getElementById('file-list');
+const progress  = document.getElementById('progress');
+const canvas    = document.getElementById('canvas');
+const bar       = document.getElementById('bar');
+const barWrap   = document.getElementById('bar-wrap');
+const btn       = document.getElementById('convert-btn');
+
+let svgFiles = [];
+
+drop.addEventListener('click', () => fileInput.click());
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); });
+fileInput.addEventListener('change', e => handleFiles(e.target.files));
+
+async function handleFiles(files) {
+  svgFiles = [];
+  fileList.innerHTML = '';
+  progress.textContent = '';
+  progress.className = '';
+  barWrap.style.display = 'none';
+  bar.style.width = '0%';
+
+  for (const file of files) {
+    const isZip = file.name.endsWith('.zip') || file.type.includes('zip');
+    if (isZip) {
+      setProgress('Reading ZIP...');
+      try {
+        const zip = await JSZip.loadAsync(file);
+        const entries = Object.values(zip.files).filter(f => !f.dir && f.name.toLowerCase().endsWith('.svg'));
+        for (const entry of entries) {
+          const text = await entry.async('text');
+          const name = entry.name.split('/').pop();
+          svgFiles.push({ name, svgText: text });
+        }
+      } catch(e) {
+        setProgress('Failed to read ZIP: ' + e.message, 'err');
+        return;
+      }
+    } else if (file.name.toLowerCase().endsWith('.svg') || file.type === 'image/svg+xml') {
+      const text = await file.text();
+      svgFiles.push({ name: file.name, svgText: text });
+    }
+  }
+
+  svgFiles.forEach(f => {
+    const row = document.createElement('div');
+    row.className = 'file-row';
+    row.id = 'row-' + CSS.escape(f.name);
+    row.innerHTML = `<span class="name" title="${f.name}">${f.name}</span><span class="status">ready</span>`;
+    fileList.appendChild(row);
+  });
+
+  if (svgFiles.length > 0) {
+    setProgress(`${svgFiles.length} SVG file${svgFiles.length > 1 ? 's' : ''} loaded — ready to convert`);
+  } else {
+    setProgress('No SVG files found in the selection.', 'err');
+  }
+}
+
+function setProgress(msg, type) {
+  progress.textContent = msg;
+  progress.className = type || '';
+}
+
+function getSvgDimensions(svgText) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(svgText, 'image/svg+xml');
+  const svg = doc.documentElement;
+  let w = parseFloat(svg.getAttribute('width'));
+  let h = parseFloat(svg.getAttribute('height'));
+  if (!w || !h) {
+    const vb = svg.getAttribute('viewBox');
+    if (vb) {
+      const p = vb.trim().split(/[\s,]+/);
+      w = parseFloat(p[2]);
+      h = parseFloat(p[3]);
+    }
+  }
+  return { w: w || 800, h: h || 800 };
+}
+
+function svgToDataURL(svgText, scale, fmt) {
+  return new Promise((resolve, reject) => {
+    const { w, h } = getSvgDimensions(svgText);
+    const pw = Math.round(w * scale);
+    const ph = Math.round(h * scale);
+
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(svgText, 'image/svg+xml');
+    const svgEl = doc.documentElement;
+    svgEl.setAttribute('width', pw);
+    svgEl.setAttribute('height', ph);
+
+    const serialized = new XMLSerializer().serializeToString(svgEl);
+    const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+
+    const img = new Image();
+    img.onload = () => {
+      canvas.width = pw;
+      canvas.height = ph;
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, pw, ph);
+      if (fmt === 'jpeg') {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, pw, ph);
+      }
+      ctx.drawImage(img, 0, 0, pw, ph);
+      URL.revokeObjectURL(url);
+      resolve(canvas.toDataURL('image/' + fmt, fmt === 'jpeg' ? 0.92 : undefined));
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Render failed'));
+    };
+    img.src = url;
+  });
+}
+
+function dataURLtoBytes(dataURL) {
+  const base64 = dataURL.split(',')[1];
+  const bin = atob(base64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return arr;
+}
+
+async function startConvert() {
+  if (svgFiles.length === 0) { setProgress('No files loaded yet.', 'err'); return; }
+
+  const fmt   = document.getElementById('fmt').value;
+  const scale = parseFloat(document.getElementById('scale').value) || 2;
+  const ext   = fmt === 'jpeg' ? 'jpg' : 'png';
+
+  btn.disabled = true;
+  barWrap.style.display = 'block';
+  bar.style.width = '0%';
+
+  const zip = new JSZip();
+  let done = 0;
+
+  for (let i = 0; i < svgFiles.length; i++) {
+    const f = svgFiles[i];
+    const rowId = 'row-' + CSS.escape(f.name);
+    const row = document.getElementById(rowId);
+    const statusEl = row ? row.querySelector('.status') : null;
+
+    if (statusEl) statusEl.textContent = 'converting...';
+    setProgress(`Converting ${i + 1} of ${svgFiles.length}...`);
+
+    try {
+      const dataURL = await svgToDataURL(f.svgText, scale, fmt);
+      const bytes   = dataURLtoBytes(dataURL);
+      const outName = f.name.replace(/\.svg$/i, '') + '.' + ext;
+      zip.file(outName, bytes);
+      if (statusEl) { statusEl.textContent = 'done'; statusEl.className = 'status ok'; }
+    } catch(e) {
+      if (statusEl) { statusEl.textContent = 'failed'; statusEl.className = 'status err'; }
+    }
+
+    done++;
+    bar.style.width = Math.round((done / svgFiles.length) * 100) + '%';
+  }
+
+  setProgress('Zipping...');
+  const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(zipBlob);
+  a.download = `shayari_${ext}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(a.href);
+
+  setProgress(`Done! ${svgFiles.length} files saved as shayari_${ext}.zip`, 'ok');
+  btn.disabled = false;
+}
+</script>
+</body>
+</html>
